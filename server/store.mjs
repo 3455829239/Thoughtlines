@@ -63,6 +63,18 @@ export function completeFollowup(state, id) {
   return item
 }
 
+export function reviseMain(state, change, mergedCandidateIds = []) {
+  const current = state.versions.at(-1)
+  const next = {
+    ...structuredClone(current), id: randomUUID(), version_number: current.version_number + 1,
+    created_at: new Date().toISOString(), merged_candidate_ids: mergedCandidateIds,
+  }
+  change(next)
+  state.versions.push(next)
+  state.project.current_version = next.version_number
+  return next
+}
+
 export function applyMerge(state, candidateId, status) {
   const candidate = state.runs.flatMap((run) => run.candidates).find((entry) => entry.id === candidateId)
   if (!candidate || !state.project) throw new AppError(404, '合并候选不存在。')
@@ -74,29 +86,27 @@ export function applyMerge(state, candidateId, status) {
     return candidate
   }
 
-  const current = state.versions.at(-1)
-  const next = {
-    ...structuredClone(current), id: randomUUID(), version_number: current.version_number + 1,
-    created_at: new Date().toISOString(), merged_candidate_ids: [candidate.id],
-  }
-  const items = next[candidate.target_section]
-  const target = items.findIndex((item) => item.id === candidate.target_item_id)
-  if (candidate.operation !== 'add' && (target < 0 || items[target].text !== candidate.expected_text)) {
-    throw new AppError(409, '这条提案的目标已经变更。请重新分析或拒绝旧草稿。')
-  }
-  if (candidate.operation !== 'resolve') {
-    const normalized = (value) => value.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')
-    if (items.some((item) => normalized(item.text) === normalized(candidate.proposed_change))) {
-      throw new AppError(409, '相同内容已存在于当前 Main，请处理重复草稿。')
+  const next = reviseMain(state, (draft) => {
+    const items = draft[candidate.target_section]
+    const target = items.findIndex((item) => item.id === candidate.target_item_id)
+    if (candidate.operation !== 'add' && (target < 0 || items[target].text !== candidate.expected_text)) {
+      throw new AppError(409, '这条提案的目标已经变更。请重新分析或拒绝旧草稿。')
     }
-  }
-  if (candidate.operation === 'add') items.push({ id: randomUUID(), text: candidate.proposed_change })
-  else if (candidate.operation === 'replace') items[target] = { ...items[target], text: candidate.proposed_change }
-  else items.splice(target, 1)
+    if (candidate.operation !== 'resolve') {
+      const normalized = (value) => value.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')
+      if (items.some((item) => normalized(item.text) === normalized(candidate.proposed_change))) {
+        throw new AppError(409, '相同内容已存在于当前 Main，请处理重复草稿。')
+      }
+    }
+    const adopted = { text: candidate.proposed_change, source_ids: candidate.source_ids ?? [],
+      ...(candidate.branch_id ? { branch_ids: [candidate.branch_id] } : {}) }
+    if (candidate.operation === 'add') items.push({ id: randomUUID(), ...adopted })
+    else if (candidate.operation === 'replace') items[target] = { ...items[target], ...adopted }
+    else items.splice(target, 1)
+    if (candidate.target_section === 'plan' && candidate.focus_title) draft.focus_title = candidate.focus_title
+  }, [candidate.id])
   candidate.status = 'confirmed'
   candidate.merged_version = next.version_number
   candidate.reviewed_at = next.created_at
-  state.versions.push(next)
-  state.project.current_version = next.version_number
   return candidate
 }

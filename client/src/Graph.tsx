@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { BaseEdge, Controls, Handle, Position, ReactFlow, type Edge, type EdgeProps, type Node, type NodeProps } from '@xyflow/react'
 import type { CSSProperties, ReactNode } from 'react'
-import type { Candidate, MainVersion, Run, Selection } from './types'
+import type { Candidate, MainVersion, Milestone, Run, Selection } from './types'
 
 export const colors = ['#397fc5', '#238d84', '#b65b35', '#6155b2', '#a13b75', '#64752a', '#446a7d', '#9a5f15']
 export const kinds = { exploration: '探索', refinement: '细化', evidence: '证据', decision: '决策', revision: '修正' }
+export const milestones: Record<Milestone, string> = {
+  initial: '初始想法', problem: '发现问题', shift: '方向修正', decision: '形成决策',
+}
 export const statuses = { open: '未解决', exploring: '探索中', concluded: '已有结论' }
 export const mergeTitle = (candidate: Candidate) => candidate.title ?? candidate.proposed_change.split(/[。；\n]/u)[0]
 
@@ -61,12 +64,13 @@ function layout(versions: MainVersion[], run: Run, mergeRecords: Candidate[], wi
   let parentMain: string | undefined
   versions.forEach((version) => {
     const merged = mergeRecords.find((item) => version.merged_candidate_ids.includes(item.id))
-    addNode({ kind: 'version', id: version.id }, merged ? mergeTitle(merged) : '建立项目基线',
+    addNode({ kind: 'version', id: version.id }, merged ? mergeTitle(merged) : version.focus_title ?? '建立项目基线',
       (merged ? '正式合并 · v' : 'Main v') + version.version_number, mainColor, 0, merged ? 'merge' : 'version')
     if (parentMain) addEdge(parentMain, version.id, '#9ca5ae')
     parentMain = version.id
     if (version.id !== base?.id) return
 
+    let eventIndex = nodes.length - 1
     run.branches.forEach((branch, index) => {
       const tone = colors[index % colors.length]
       const lane = index + 1
@@ -76,14 +80,19 @@ function layout(versions: MainVersion[], run: Run, mergeRecords: Candidate[], wi
       for (const id of branch.commit_ids) {
         const commit = commits.get(id)
         if (!commit) continue
-        addNode({ kind: 'commit', id }, commit.title, commit.prior ? '思考变化' : '新增信息', tone, lane)
+        addNode({ kind: 'commit', id }, commit.title,
+          commit.milestone ? milestones[commit.milestone] : commit.prior ? '思考变化' : '新增信息', tone, lane)
         addEdge(parent, id, tone)
         parent = id
       }
     })
     for (const event of run.main_events ?? []) {
+      const anchors = event.from_commit_ids.map((id) => nodes.findIndex((node) => node.id === id)).filter((i) => i >= 0)
+      eventIndex = anchors.length ? Math.max(eventIndex, ...anchors) + 1 : nodes.length
       addNode({ kind: 'main-event', id: event.id }, event.title,
         event.from_commit_ids.length ? '回到 Main' : 'Main · 讨论', mainColor, 0)
+      const eventNode = nodes.pop()
+      if (eventNode) nodes.splice(eventIndex, 0, eventNode)
       addEdge(parentMain, event.id, '#9ca5ae')
       parentMain = event.id
       for (const id of event.from_commit_ids) addEdge(id, event.id, mainColor, 'target')
@@ -118,7 +127,7 @@ export function Graph({ run, versions, mergeRecords, selected, onSelect, empty }
   const graph = useMemo(() => run && layout(versions, run, mergeRecords, width, onSelect), [versions, run, mergeRecords, width, onSelect])
   if (!run || !graph) return <div className="graph-grid graph-empty">{empty}</div>
   return <div ref={panel} className="graph-grid graph-flow"
-    style={{ height: Math.min(510, Math.max(235, graph.nodes.length * 39 + 49)) }}>
+    style={{ height: Math.min(560, Math.max(235, graph.nodes.length * 39 + 49)) }}>
     <ReactFlow<RadarNode, RadarEdge> key={run.id}
       nodes={graph.nodes.map((node) => ({ ...node, selected: node.id === selected?.id }))}
       edges={graph.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}

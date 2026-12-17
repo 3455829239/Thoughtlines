@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { recordCompetitionPlan, startDashboard } from '../server/local-demo.mjs'
 import { mkdir, mkdtemp, rm, rmdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -54,4 +55,21 @@ test('replacement and closing a question preserve old snapshots and reject stale
   assert.deepEqual(state.versions.map((version) => version.unresolved_questions.map((entry) => entry.text)),
     [[], ['保留证据'], ['验证证据质量'], []])
   assert.equal(state.runs[0].candidates[2].status, 'pending')
+})
+test('the current focus changes with the dashboard phase and older plans stay intact', async () => {
+  const state = { project: null, versions: [], runs: [{ id: 'local-competition-timeline-v2', candidates: [] }] }
+  createProject(state, { name: 'Example', goal: 'Track this hackathon project' })
+  const store = { read: () => state, update: async (change) => change(state) }
+  await recordCompetitionPlan(store)
+  await recordCompetitionPlan(store)
+  const graphVersion = structuredClone(state.versions.at(-1))
+  assert.equal(graphVersion.focus_stage, 'git-demo')
+  assert.match(graphVersion.focus_title, /Git/)
+  assert.ok(graphVersion.plan.some((item) => item.text.includes('暂缓可视化看板')))
+  const next = startDashboard(state)
+  assert.equal(next.focus_title, '设计项目可视化看板')
+  assert.equal(startDashboard(state).id, next.id)
+  assert.equal(state.versions.length, 3)
+  assert.deepEqual(state.versions[1], graphVersion)
+  assert.equal(state.versions[0].plan.length, 0)
 })

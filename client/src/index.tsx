@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { api, displayDate, post } from './api'
-import { Graph, colors, kinds, mergeTitle, statuses } from './Graph'
+import { Graph, colors, kinds, mergeTitle, milestones, statuses } from './Graph'
+import { ProjectProgress, ProgressSectionDetails } from './ProjectProgress'
 import { Scope } from './Scope'
 import { Evidence } from './Sources'
+import type { ProgressEdit, ProgressGrouping, ProgressSection } from './progress-data'
 import type { Candidate, MainVersion, PriorThought, Run, Section, Selection, Workspace } from './types'
 import '@xyflow/react/dist/style.css'
 import './style.css'
@@ -16,7 +18,9 @@ const followupLabels = { verification: '已决定 · 待验证', action: '已明
 
 function Mark() { return <span className="mark" aria-hidden="true"><i /><b /></span> }
 
-function MainContents({ version, run, select }: { version: MainVersion; run?: Run; select?: (item: Selection) => void }) {
+function MainContents({ version, run, select, startDashboard, busy }: {
+  version: MainVersion; run?: Run; select?: (item: Selection) => void; startDashboard?: () => void; busy?: boolean
+}) {
   const plan = [...new Set([...version.plan, ...version.confirmed_decisions].map((item) => item.text))]
   const pending = run?.followups?.filter((item) => item.status === 'pending') ?? []
   const verification = pending.filter((item) => item.kind === 'verification')
@@ -26,10 +30,11 @@ function MainContents({ version, run, select }: { version: MainVersion; run?: Ru
   const questions = run?.questions.filter((item) => !version.unresolved_questions.some((official) => official.text === item.question)) ?? []
   const hasQuestions = version.unresolved_questions.length > 0 || questions.length > 0
   return <div className="main-contents">
-    <section><h3>当前项目目标</h3><p className="main-goal">{version.project_goal}</p></section>
     <section><h3>已确定的方案 <span className="count">{plan.length}</span></h3>
       {plan.length ? <ul className="main-items">{plan.map((text) => <li key={text}>{text}</li>)}</ul>
         : <p className="muted">暂无已确定的方案。</p>}
+      {version.focus_stage === 'git-demo' && startDashboard && <button type="button" className="button small dashboard-start"
+        disabled={busy} onClick={startDashboard}>开始可视化看板</button>}
     </section>
     <section><h3>仍待确定的部分</h3>
       <h4 className="progress-label">尚未回答的问题</h4>
@@ -59,6 +64,9 @@ function MainContents({ version, run, select }: { version: MainVersion; run?: Ru
 function VersionChanges({ version, previous }: { version: MainVersion; previous?: MainVersion }) {
   if (!previous) return <div className="detail-block"><h4>版本差异</h4><p className="muted">这是初始版本。</p></div>
   const changes: { key: string; section: string; before?: string; after?: string }[] = []
+  if (previous.focus_title !== version.focus_title) {
+    changes.push({ key: 'focus', section: '当前方向', before: previous.focus_title, after: version.focus_title })
+  }
   if (previous.project_goal !== version.project_goal) {
     changes.push({ key: 'goal', section: '项目目标', before: previous.project_goal, after: version.project_goal })
   }
@@ -110,10 +118,10 @@ function Setup({ create, busy }: { create: (name: string, goal: string) => Promi
   </form>
 }
 
-function Inspector({ workspace, run, selection, select, act, complete, busy }: {
+function Inspector({ workspace, run, selection, select, act, complete, busy, hidden }: {
   workspace: Workspace; run?: Run; selection: Selection | null; select: (item: Selection) => void
   act: (id: string, status: 'confirmed' | 'rejected') => Promise<void>; busy: boolean
-  complete: (id: string) => Promise<void>
+  complete: (id: string) => Promise<void>; hidden: boolean
 }) {
   const commit = selection?.kind === 'commit' ? run?.commits.find((item) => item.id === selection.id) : undefined
   const version = selection?.kind === 'version' ? workspace.versions.find((item) => item.id === selection.id) : undefined
@@ -141,6 +149,9 @@ function Inspector({ workspace, run, selection, select, act, complete, busy }: {
       {candidate.title && <p>{candidate.proposed_change}</p>}
       {branchLink}
       {branchTheme}
+      {candidate.focus_title && candidate.target_section === 'plan' && <div className="detail-block">
+        <h4>合并后的当前方向</h4><p>{candidate.focus_title}</p>
+      </div>}
       {candidate.expected_text && <div className="detail-block"><h4>当前提案所针对的内容</h4><p>{candidate.expected_text}</p></div>}
       <div className="detail-block"><h4>{run?.origin === 'local' ? '建议理由' : 'AI 建议理由'}</h4><p>{candidate.reason}</p></div>
       <div className="detail-block"><h4>原始聊天证据</h4><Evidence ids={candidate.source_ids} /></div>
@@ -152,8 +163,9 @@ function Inspector({ workspace, run, selection, select, act, complete, busy }: {
     </div>
   } else if (commit) {
     detail = <div className="detail">
-      <div className="detail-tags"><span className="pill pending">{commit.prior ? '思考变化' : '新增信息'}</span>
-        <span className="pill">{kinds[commit.type]}</span></div>
+      <div className="detail-tags"><span className="pill pending">
+        {commit.milestone ? milestones[commit.milestone] : commit.prior ? '思考变化' : '新增信息'}</span>
+        {!commit.milestone && <span className="pill">{kinds[commit.type]}</span>}</div>
       <h3>{commit.title}</h3>{branchLink}{branchTheme}
       <ThoughtChange item={commit} />
       {commit.timestamp && <p className="muted">{displayDate(commit.timestamp)}</p>}
@@ -196,7 +208,7 @@ function Inspector({ workspace, run, selection, select, act, complete, busy }: {
     const mergedTitles = previous.filter((item) => version.merged_candidate_ids.includes(item.id))
     detail = <div className="detail">
       <span className="pill">{version.merged_candidate_ids.length ? '正式合并' : '版本快照'}</span>
-      <h3>{mergedTitles[0] ? mergeTitle(mergedTitles[0]) : 'Main v' + version.version_number}</h3>
+      <h3>{mergedTitles[0] ? mergeTitle(mergedTitles[0]) : version.focus_title ?? 'Main v' + version.version_number}</h3>
       <p className="muted">Main v{version.version_number} · {displayDate(version.created_at)}</p>
       <VersionChanges version={version} previous={predecessor} />
       <MainContents version={version} />
@@ -211,15 +223,23 @@ function Inspector({ workspace, run, selection, select, act, complete, busy }: {
       })}
     </div>
   } else if (branch) {
-    const first = run?.commits.find((item) => item.id === branch.commit_ids[0])
+    const commits = branch.commit_ids.flatMap((id) => {
+      const commit = run?.commits.find((item) => item.id === id)
+      return commit ? [commit] : []
+    })
+    const first = commits[0]
     detail = <div className="detail">
       <div className="detail-tags"><span className="pill">分支问题</span><span className="pill pending">{statuses[branch.status]}</span></div><h3>{branch.question}</h3>
       <p className="muted">{branch.commit_ids.length} 个思考节点 · {branch.source_ids.length} 个来源</p>
       {branchTheme}
       {first && <div className="detail-block"><h4>为什么从这里分支</h4><p>{first.reason}</p><Evidence ids={first.source_ids} /></div>}
-      <div className="detail-block"><h4>思考节点</h4><div className="inline-list">{branch.commit_ids.map((id) =>
-        <button className="text-button" key={id} onClick={() => select({ kind: 'commit', id })}>
-          {run?.commits.find((item) => item.id === id)?.title} →</button>)}</div></div>
+      <div className="detail-block"><h4>思考演变</h4>
+        <ol className="thought-steps">{commits.map((item) => <li key={item.id}>
+          <button className="text-button" onClick={() => select({ kind: 'commit', id: item.id })}>
+            <strong>{item.title}</strong>
+            <small>{item.milestone ? milestones[item.milestone] : item.prior ? '思考变化' : '新增信息'}</small>
+          </button></li>)}</ol>
+      </div>
     </div>
   } else {
     detail = <div className="inspector-empty">
@@ -228,7 +248,7 @@ function Inspector({ workspace, run, selection, select, act, complete, busy }: {
     </div>
   }
   const related = followup ? [] : run?.candidates.filter((item) => !branch || (item.branch_id === branch.id && (!commit || item.commit_ids.includes(commit.id)))) ?? []
-  return <aside id="node-details" className="panel inspector" aria-label="节点详情">
+  return <aside id="node-details" className="panel inspector" aria-label="节点详情" hidden={hidden}>
     <div className="panel-heading"><h2>节点详情</h2><span className="panel-glyph" aria-hidden="true">◫</span></div>
     {detail}
     {run && !followup && <section className="candidate-list">
@@ -250,15 +270,31 @@ function App() {
   const [scope, setScope] = useState(false)
   const [runId, setRunId] = useState<string>()
   const [selection, setSelection] = useState<Selection | null>(null)
+  const [progressId, setProgressId] = useState<string | null>(null)
+  const [progressBusy, setProgressBusy] = useState(false)
+  const attemptedProgress = useRef(new Set<string>())
+  const [showProgressDetails, setShowProgressDetails] = useState(false)
   const openGraphNode = useCallback((item: Selection) => {
     setSelection(item)
-    const details = document.getElementById('node-details')
-    if (!details) return
-    details.scrollTop = 0
-    if (window.matchMedia('(max-width: 1040px)').matches) {
-      requestAnimationFrame(() => details.scrollIntoView({ block: 'start' }))
-    }
+    setShowProgressDetails(false)
+    requestAnimationFrame(() => {
+      const details = document.getElementById('node-details')
+      if (!details) return
+      details.scrollTop = 0
+      if (window.matchMedia('(max-width: 1040px)').matches) details.scrollIntoView({ block: 'start' })
+    })
   }, [])
+
+  function openProgressSection(id: string) {
+    setProgressId(id)
+    setShowProgressDetails(true)
+    requestAnimationFrame(() => {
+      const details = document.getElementById('progress-section-details')
+      if (!details) return
+      details.scrollTop = 0
+      if (window.matchMedia('(max-width: 1040px)').matches) details.scrollIntoView({ block: 'nearest' })
+    })
+  }
 
   async function refresh() {
     const data = await api<Workspace>('/workspace')
@@ -298,11 +334,71 @@ function App() {
     } catch (err) { setError((err as Error).message) } finally { setBusy(false) }
   }
 
+  async function beginDashboard() {
+    setBusy(true); setError('')
+    try {
+      const version = await post<MainVersion>('/focus/dashboard')
+      await refresh()
+      openGraphNode({ kind: 'version', id: version.id })
+    } catch (err) { setError((err as Error).message) } finally { setBusy(false) }
+  }
+
   const project = workspace?.project
   const main = workspace?.versions.at(-1)
+  const focusTitle = main?.focus_title ?? project?.name ?? '从项目目标开始'
   const latestRun = workspace?.runs.at(-1)
   const run = workspace?.runs.find((item) => item.id === runId) ?? latestRun
   const localDemo = workspace?.runs.some((item) => item.origin === 'local') ?? false
+  const progressSections = run?.progress_sections ?? []
+  const progressSelection = progressSections.find((item) => item.id === progressId) ?? null
+  const progressVisible = showProgressDetails && !!progressSelection
+
+  const updateProgress = useCallback((runId: string, sections: ProgressSection[], generated = false) => {
+    setWorkspace((current) => current && ({
+      ...current, runs: current.runs.map((item) => item.id === runId ? {
+        ...item, progress_sections: sections, progress_generated: generated || item.progress_generated,
+      } : item),
+    }))
+  }, [])
+
+  const analyzeProgress = useCallback(async (id: string) => {
+    setProgressBusy(true); setError('')
+    try {
+      const sections = await post<ProgressSection[]>('/runs/' + encodeURIComponent(id) + '/progress')
+      updateProgress(id, sections, true)
+    } catch (err) { setError((err as Error).message) } finally { setProgressBusy(false) }
+  }, [updateProgress])
+
+  useEffect(() => {
+    if (!run?.branches.length || run.id !== latestRun?.id || run.progress_generated ||
+        attemptedProgress.current.has(run.id) || progressBusy || !workspace?.model_ready) return
+    attemptedProgress.current.add(run.id)
+    void analyzeProgress(run.id)
+  }, [run, latestRun?.id, workspace?.model_ready, progressBusy, analyzeProgress])
+
+  async function saveProgress(id: string, edit: ProgressEdit) {
+    if (!run || progressBusy) return false
+    setProgressBusy(true); setError('')
+    try {
+      const sections = await api<ProgressSection[]>('/runs/' + encodeURIComponent(run.id) + '/progress/' + encodeURIComponent(id), {
+        method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(edit),
+      })
+      updateProgress(run.id, sections)
+      return true
+    } catch (err) { setError((err as Error).message); return false } finally { setProgressBusy(false) }
+  }
+
+  async function groupProgress(action: ProgressGrouping) {
+    if (!run || progressBusy) return false
+    setProgressBusy(true); setError('')
+    try {
+      const result = await post<{ sections: ProgressSection[]; selected_id: string }>(
+        '/runs/' + encodeURIComponent(run.id) + '/progress/group', action)
+      updateProgress(run.id, result.sections)
+      setProgressId(result.selected_id)
+      return true
+    } catch (err) { setError((err as Error).message); return false } finally { setProgressBusy(false) }
+  }
 
   return <>
     <header className="topbar">
@@ -321,10 +417,10 @@ function App() {
         <div>
           <div className="project-kicker"><span className="small-line" />单项目工作台</div>
           <h1>{project?.name ?? '项目探索工作台'}</h1>
-          <p>{project?.goal ?? '从历史聊天追溯思考变化，把有证据的结论合并回项目主线。'}</p>
+          {!project && <p>从历史聊天追溯思考变化，把有证据的结论合并回项目主线。</p>}
         </div>
         {!!workspace && <div className="project-actions">
-          <button disabled={!main} className="button" onClick={() => main && setSelection({ kind: 'version', id: main.id })}>
+          <button disabled={!main} className="button" onClick={() => main && openGraphNode({ kind: 'version', id: main.id })}>
             <i className="main-dot" /> Main {main ? 'v' + main.version_number : '待创建'}
           </button>
           <button className="button" onClick={() => setScope(true)}>{workspace.chats.length} 段聊天</button>
@@ -338,7 +434,7 @@ function App() {
       {workspace ? <div className="workbench">
         <aside className="panel sidebar" aria-label="项目主线与问题">
           <div className="panel-heading"><h2>项目主线</h2><span className="pill">{main ? 'v' + main.version_number : 'Main'}</span></div>
-          {main ? <MainContents version={main} run={latestRun} select={(item) => {
+          {main ? <MainContents version={main} run={latestRun} busy={busy} startDashboard={() => void beginDashboard()} select={(item) => {
             setRunId(latestRun?.id)
             openGraphNode(item)
           }} /> : <div className="sidebar-empty">
@@ -353,12 +449,11 @@ function App() {
               <span style={{ background: colors[i % colors.length] }} />{branch.question}</button>)}
           </section>
         </aside>
-        <section className="panel graph-panel" aria-label="探索分支图">
+        <section className="panel graph-panel" aria-labelledby="current-focus-title">
           <div className="panel-heading graph-heading">
-            <div><h2>探索分支图</h2><p>{run?.origin === 'local' ? '已从本地导出整理。点击节点查看原始消息。'
-              : run ? '点击节点查看细节，拖动或缩放画布。' : '沿 Main 追踪探索、思考变化与合并。'}</p></div>
+            <h2 id="current-focus-title">{focusTitle}</h2>
             {workspace.runs.length > 0 && <select className="run-select" aria-label="分析历史"
-              value={run?.id} onChange={(event) => { setRunId(event.target.value); setSelection(null) }}>
+              value={run?.id} onChange={(event) => { setRunId(event.target.value); setSelection(null); setShowProgressDetails(false) }}>
               {workspace.runs.slice().reverse().map((item, index) =>
                 <option key={item.id} value={item.id}>{item.origin === 'local'
                   ? item.main_events?.length ? '本地整理 · 比赛项目时间线' : '本地整理 · 初版'
@@ -394,13 +489,23 @@ function App() {
             </details> : <span>等待分析</span>}
           </div>
         </section>
-        <Inspector workspace={workspace} run={run} selection={selection} select={setSelection} act={act} complete={complete} busy={busy} />
+        <div className="right-rail">
+          <ProjectProgress sections={progressSections} selected={progressId} onSelect={openProgressSection}
+            busy={progressBusy} canAnalyze={workspace.model_ready} onAnalyze={() => { if (run) void analyzeProgress(run.id) }} />
+          <Inspector workspace={workspace} run={run} selection={selection} select={setSelection} act={act}
+            complete={complete} busy={busy} hidden={progressVisible} />
+          <ProgressSectionDetails item={progressSelection} sections={progressSections} branches={run?.branches ?? []}
+            commits={run?.commits ?? []} hidden={!progressVisible}
+            busy={progressBusy} onBack={() => setShowProgressDetails(false)} onSave={saveProgress}
+            onGroup={groupProgress} onNode={openGraphNode} />
+        </div>
       </div> : !error && <p className="notice">正在读取本地工作台…</p>}
     </main>
     {scope && workspace && <Scope workspace={workspace} refresh={refresh} onClose={() => setScope(false)} libraryOnly={localDemo}
       onRun={(result) => {
         setRunId(result.id)
         setScope(false)
+        setShowProgressDetails(false)
         const first = result.commits[0]
         setSelection(first ? { kind: 'commit', id: first.id } : null)
       }} />}

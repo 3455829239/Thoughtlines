@@ -81,16 +81,19 @@ test('before evidence must precede the change, and followups can exist without q
   const response = output(after)
   const node = response.branches[0].commits[0]
   node.prior = { text: '整理所有聊天。', source_ids: [before] }
+  node.milestone = 'shift'
   response.questions = []
   response.followups = [{ kind: 'verification', title: '试读一次分支图', reason: '检查能否理解收敛过程。',
     priority: true, source_ids: [after] }]
   const result = await analyze({ ask: async () => response }, project, main, [chat])
   assert.deepEqual(result.commits[0].prior, node.prior)
+  assert.equal(result.commits[0].milestone, 'shift')
   assert.equal(result.followups[0].status, 'pending')
   assert.equal(result.questions.length, 0)
   node.prior.source_ids = [after]
   const unsupported = await analyze({ ask: async () => response }, project, main, [chat])
   assert.equal(unsupported.commits[0].prior, undefined)
+  assert.equal(unsupported.commits[0].milestone, undefined)
 })
 
 test('analysis rejects nonexistent and out-of-scope evidence, mismatched commits and cyclic dependencies', async () => {

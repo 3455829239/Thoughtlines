@@ -7,7 +7,8 @@ import { analyze, createModel, judgeRelevance, prepareRelevance } from './analys
 import { loadModelConfig } from './config.mjs'
 import { AppError } from './errors.mjs'
 import { mergeImported, parseExport } from './import.mjs'
-import { loadLocalDemo } from './local-demo.mjs'
+import { loadLocalDemo, recordCompetitionPlan, startDashboard } from './local-demo.mjs'
+import { editProgress, inferProgress, progressEdit, progressGrouping, progressView, regroupProgress, saveProgress } from './progress.mjs'
 import { limits, recall } from './retrieval.mjs'
 import { applyMerge, completeFollowup, createProject, openStore } from './store.mjs'
 
@@ -16,7 +17,10 @@ const model = createModel(loadModelConfig())
 const port = Number(process.env.PORT ?? 4173)
 const dev = process.argv.includes('--dev')
 const store = await openStore(resolve(root, process.env.THOUGHT_RADAR_DATA || 'data/workspace.json'))
-if (!process.env.THOUGHT_RADAR_DATA) await loadLocalDemo(store, root)
+if (!process.env.THOUGHT_RADAR_DATA) {
+  await loadLocalDemo(store, root)
+  await recordCompetitionPlan(store)
+}
 
 const app = express()
 const server = createServer(app)
@@ -62,7 +66,9 @@ function chatInfo(chat) {
 
 app.get('/api/workspace', (_req, res) => {
   const { project, versions, runs, conversations } = store.read()
-  res.json({ project, versions, runs, chats: conversations.map(chatInfo), model_ready: model.ready, limits })
+  res.json({ project, versions, runs: runs.map((run) => ({ ...run, progress_sections: progressView(run, versions.at(-1)),
+    progress_generated: run.progress_generated ?? run.progress_sections?.some((item) => item.origin === 'model') ?? false })),
+    chats: conversations.map(chatInfo), model_ready: model.ready, limits })
 })
 
 app.post('/api/project', json, async (req, res) => {
@@ -137,6 +143,51 @@ app.post('/api/merges/:id', json, async (req, res) => {
 
 app.post('/api/followups/:id/complete', json, async (req, res) => {
   res.json(await store.update((draft) => completeFollowup(draft, req.params.id)))
+})
+
+app.post('/api/focus/dashboard', json, async (_req, res) => {
+  res.json(await store.update(startDashboard))
+})
+
+function findRun(state, runId) {
+  const run = state.runs.find((item) => item.id === runId)
+  if (!run) throw new AppError(404, '该分析批次不存在。')
+  return run
+}
+
+app.post('/api/runs/:runId/progress', json, async (req, res) => {
+  const state = store.read()
+  const run = findRun(state, req.params.runId)
+  const main = state.versions.at(-1)
+  const proposed = await modelCall(() => inferProgress(model, state.project, main, run, state.conversations))
+  const view = await store.update((draft) => {
+    const target = findRun(draft, req.params.runId)
+    saveProgress(target, main, proposed)
+    return progressView(target, main)
+  }, state.revision)
+  res.json(view)
+})
+
+app.post('/api/runs/:runId/progress/group', json, async (req, res) => {
+  const action = parse(progressGrouping, req)
+  const result = await store.update((state) => {
+    const run = findRun(state, req.params.runId)
+    const main = state.versions.at(-1)
+    const selected_id = regroupProgress(run, main, action)
+    return { sections: progressView(run, main), selected_id }
+  })
+  res.json(result)
+})
+
+app.patch('/api/runs/:runId/progress/:sectionId', json, async (req, res) => {
+  const edit = parse(progressEdit, req)
+  const view = await store.update((state) => {
+    const run = findRun(state, req.params.runId)
+    const main = state.versions.at(-1)
+    editProgress(run, main, req.params.sectionId, edit)
+    return progressView(run, main)
+  })
+  res.json(view)
 })
 
 app.use('/api', (_req, _res, next) => next(new AppError(404, '接口不存在。')))
